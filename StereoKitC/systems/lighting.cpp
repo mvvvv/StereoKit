@@ -117,7 +117,7 @@ static void check_pending_skytex() {
 		local.sky_tex = tex;
 
 		// Custom sky materials need a 'source' cubemap parameter for this.
-		if (local.sky_mat != nullptr && !material_set_texture(local.sky_mat, "source", local.sky_tex))
+		if (local.sky_mat != nullptr && !material_set_texture_id(local.sky_mat, hash_string("source"), local.sky_tex))
 			log_warn("Skybox material has no 'source' texture parameter, the skybox texture was not applied.");
 	}
 }
@@ -167,7 +167,7 @@ void lighting_check_pending() {
 
 bool lighting_init() {
 	// Create a default skybox mesh
-	local.sky_mesh = mesh_create();
+	local.sky_mesh = mesh_create_fmt(VERT_FORMAT_PACKED, true);
 	vind_t inds [] = {2,1,0, 3,2,0};
 	vert_t verts[] = {
 		vert_t{ {-1, 1,1}, {0,0,1}, {0,0}, {255,255,255,255} },
@@ -366,7 +366,7 @@ void render_set_skybox_material(material_t skybox_material) {
 
 	// Apply the current sky texture, so texture and material can be set in
 	// either order.
-	if (local.sky_tex != nullptr && !material_set_texture(local.sky_mat, "source", local.sky_tex))
+	if (local.sky_tex != nullptr && !material_set_texture_id(local.sky_mat, hash_string("source"), local.sky_tex))
 		log_warn("Skybox material has no 'source' texture parameter, the skybox texture was not applied.");
 }
 
@@ -621,7 +621,7 @@ static void _lighting_apply_sh(const spherical_harmonics_t& sh, bool skip_ambien
 			// Splitting clamps to what the SH actually holds, and MainLight
 			// reports what was removed, so ambient plus light stays total.
 			ambient = sh;
-			light   = sh_subtract_light(ambient, light);
+			light   = sh_subtract_light(&ambient, light);
 		}
 		if (!skip_ambient)
 			_lighting_set_ambient(ambient);

@@ -62,7 +62,7 @@ void   tex_update_label   (tex_t texture);
 size_t tex_format_pitch   (tex_format_ format, int32_t width);
 void  _tex_set_options    (skr_tex_t* texture, tex_sample_ sample, tex_address_ address_mode, tex_sample_comp_ compare, int32_t anisotropy_level);
 void   tex_compute_sh     (tex_t texture);
-static void* tex_flatten_layers(tex_format_ format, int32_t width, int32_t height, void** array_data, int32_t array_count, int32_t mip_count);
+static void* tex_flatten_layers(tex_format_ format, int32_t width, int32_t height, const void* const* array_data, int32_t array_count, int32_t mip_count);
 
 const char *tex_msg_load_failed           = "Texture file failed to load: %s";
 const char *tex_msg_invalid_fmt           = "Texture invalid format: %s";
@@ -214,10 +214,15 @@ static_assert((int32_t)tex_format_r8      == (int32_t)skr_tex_fmt_r8,      "tex_
 static_assert((int32_t)tex_format_etc1_rgb== (int32_t)skr_tex_fmt_etc1_rgb,"tex_format_ is out of sync with skr_tex_fmt_");
 static_assert((int32_t)tex_format_yuv420p == (int32_t)skr_tex_fmt_yuv420p, "tex_format_ is out of sync with skr_tex_fmt_");
 
+int32_t tex_change_count = 0;
+
+///////////////////////////////////////////
+
 // Swaps in a new GPU image, so readers never see an invalid handle.
 static void tex_swap_gpu(tex_t tex, skr_tex_t gpu) {
 	skr_tex_t old = tex->gpu_tex;
 	tex->gpu_tex  = gpu;
+	atomic_increment(&tex_change_count);
 	if (skr_tex_is_valid(&old)) skr_tex_destroy(&old);
 }
 
@@ -289,7 +294,7 @@ static void tex_land(tex_t tex, skr_tex_t gpu, int32_t width, int32_t height, in
 		tex_set_meta(tex, width, height, depth, (int32_t)gpu.layer_count, format);
 	tex_update_label(tex);
 	tex_set_fallback(tex, nullptr);
-	tex->header.state = asset_state_loaded;
+	assets_set_loaded(&tex->header);
 }
 
 ///////////////////////////////////////////
@@ -583,7 +588,7 @@ asset_action_result_ tex_load_arr_parse(asset_task_t *task, asset_header_t *asse
 			continue; // the meta checks below already ran at begin
 		}
 
-		if (!tex_load_image_data(data->file_data[i], data->file_sizes[i], data->flags, &data->type, &format, &width, &height, &array_count, &mip_count, &data->color_data[i])) {
+		if (!tex_load_image_data(data->file_data[i], data->file_sizes[i], data->flags, &data->type, &format, &width, &height, &array_count, &mip_count, &data->color_data[i]) || data->color_data[i] == nullptr) {
 			log_warnf(tex_msg_invalid_fmt, data->file_names[i]);
 			data->error = asset_state_error_unsupported;
 			goto end;
@@ -616,7 +621,7 @@ end:
 
 // array_data[layer] holds that layer's whole mip chain, and the GPU wants the
 // transpose of that, so this gathers across layers into one allocation.
-static void* tex_flatten_layers(tex_format_ format, int32_t width, int32_t height, void** array_data, int32_t array_count, int32_t mip_count) {
+static void* tex_flatten_layers(tex_format_ format, int32_t width, int32_t height, const void* const* array_data, int32_t array_count, int32_t mip_count) {
 	skr_vec3i_t base_size  = { width, height, 1 };
 	size_t      total_size = 0;
 	for (int32_t mip = 0; mip < mip_count; mip++)
@@ -634,6 +639,15 @@ static void* tex_flatten_layers(tex_format_ format, int32_t width, int32_t heigh
 		mip_offset += mip_size;
 	}
 	return flat_data;
+}
+
+///////////////////////////////////////////
+
+// Uploads submit before they land, or another thread could draw an image that
+// hasn't been filled yet. Ending a nested scope doesn't submit, so that flushes.
+static void tex_upload_cmd_end(bool nested) {
+	if (nested) skr_cmd_flush();
+	skr_cmd_end();
 }
 
 ///////////////////////////////////////////
@@ -657,6 +671,7 @@ static void tex_upload_compressed(tex_t tex, const tex_upload_t* upload) {
 	tex_data.mip_count   = upload->mip_count;
 	tex_data.layer_count = upload->array_count;
 
+	bool nested = skr_cmd_is_active();
 	skr_cmd_begin();
 	skr_tex_t staging = {};
 	skr_tex_create((skr_tex_fmt_)upload->format, flags, sampler, { upload->width, upload->height, array ? upload->array_count : 1 }, 1, gen_mips ? 0 : upload->mip_count, &tex_data, &staging);
@@ -674,7 +689,7 @@ static void tex_upload_compressed(tex_t tex, const tex_upload_t* upload) {
 			result = staging;
 		}
 	}
-	skr_cmd_end();
+	tex_upload_cmd_end(nested);
 
 	tex_land(tex, result, upload->width, upload->height, 1, format);
 	// Same as _tex_set_color_flat, new content makes cached lighting stale.
@@ -795,6 +810,7 @@ bool tex_load_image_data(void *data, size_t data_size, tex_data_ flags, tex_type
 	hdr_header_t hdr_header = hdr_parse_header(data, data_size);
 	if (hdr_header.valid) {
 		hdr_image_t img = hdr_decode_pixels_rg11b10(data, data_size, &hdr_header);
+		if (img.pixels == nullptr) return false;
 		*out_format      = tex_format_rg11b10;
 		*out_array_count = 1;
 		*out_mip_count   = 1;
@@ -890,8 +906,8 @@ tex_t tex_create_file_type(const char *file, tex_type_ type, tex_data_ flags, in
 		return result;
 
 	result = tex_create(type);
-	tex_set_id(result, file);
 	result->header.state = asset_state_loading;
+	if (!assets_claim_id((void**)&result, file)) return result;
 
 	tex_load_t *load_data = tex_load_create(result, flags, 1);
 	load_data->file_names    = sk_malloc_t(char *, 1);
@@ -915,7 +931,7 @@ tex_t tex_create_file(const char *file, tex_data_ flags, int32_t priority) {
 
 ///////////////////////////////////////////
 
-tex_t tex_create_mem_type(tex_type_ type, void *data, size_t data_size, tex_data_ flags, int32_t priority) {
+static tex_t tex_create_mem_type(const char *opt_id, tex_type_ type, const void *data, size_t data_size, tex_data_ flags, int32_t priority) {
 	tex_t result = tex_create(type);
 
 	tex_load_t *load_data = tex_load_create(result, flags, 1);
@@ -935,12 +951,18 @@ tex_t tex_create_mem_type(tex_type_ type, void *data, size_t data_size, tex_data
 		load_data->error = asset_state_error_unsupported;
 		tex_load_on_failure(&result->header, load_data);
 		tex_load_free      (&result->header, load_data);
+		if (opt_id != nullptr) assets_claim_id((void**)&result, opt_id);
 		return result;
 	}
 	load_data->color_format = format;
 	tex_write_begin(result);
 	tex_load_meta  (result, load_data, load_data->color_width, load_data->color_height, load_data->color_array_count);
 	tex_write_end  (result);
+
+	if (opt_id != nullptr && !assets_claim_id((void**)&result, opt_id)) {
+		tex_load_free(nullptr, load_data);
+		return result;
+	}
 
 	static const asset_action_t actions[] = {
 		{ tex_load_arr_parse, asset_affinity_heavy },
@@ -953,8 +975,11 @@ tex_t tex_create_mem_type(tex_type_ type, void *data, size_t data_size, tex_data
 
 ///////////////////////////////////////////
 
-tex_t tex_create_mem(void *data, size_t data_size, tex_data_ flags, int32_t priority) {
-	return tex_create_mem_type(tex_type_image, data, data_size, flags, priority);
+tex_t tex_create_mem(const char *opt_unique_id_utf8, const void *data, size_t data_size, tex_data_ flags, int32_t priority) {
+	tex_t result = opt_unique_id_utf8 != nullptr ? tex_find(opt_unique_id_utf8) : nullptr;
+	return result != nullptr
+		? result
+		: tex_create_mem_type(opt_unique_id_utf8, tex_type_image, data, data_size, flags, priority);
 }
 
 ///////////////////////////////////////////
@@ -994,7 +1019,7 @@ tex_t tex_create_rendertarget(int32_t width, int32_t height, int32_t msaa, tex_f
 
 ///////////////////////////////////////////
 
-tex_t tex_create_color32(color32 *data, int32_t width, int32_t height, tex_data_ flags) {
+tex_t tex_create_color32(const color32 *data, int32_t width, int32_t height, tex_data_ flags) {
 	tex_t result = tex_create(tex_type_image, (flags & tex_data_srgb) ? tex_format_rgba32 : tex_format_rgba32_linear);
 	tex_set_colors(result, width, height, data, flags);
 
@@ -1003,7 +1028,7 @@ tex_t tex_create_color32(color32 *data, int32_t width, int32_t height, tex_data_
 
 ///////////////////////////////////////////
 
-tex_t tex_create_color128(color128 *data, int32_t width, int32_t height, tex_data_ flags) {
+tex_t tex_create_color128(const color128 *data, int32_t width, int32_t height, tex_data_ flags) {
 	tex_t result = tex_create(tex_type_image, tex_format_rgba128);
 	if (!(flags & tex_data_srgb)) {
 		tex_set_colors(result, width, height, data, flags);
@@ -1043,8 +1068,8 @@ tex_t _tex_create_file_arr(tex_type_ type, const char **files, int32_t file_coun
 	}
 
 	result = tex_create(type);
-	tex_set_id(result, file_id);
 	result->header.state = asset_state_loading;
+	if (!assets_claim_id((void**)&result, file_id)) return result;
 
 	tex_load_t *load_data = tex_load_create(result, flags, file_count);
 	load_data->file_names = sk_malloc_t(char *, file_count);
@@ -1090,8 +1115,8 @@ tex_t tex_create_cubemap_file(const char *cubemap_file, tex_data_ flags, int32_t
 	// Skyboxes are raw radiance at mip 0, while mip chains belong to
 	// reflection cubemaps. Mips shipped in the file itself are still kept.
 	result = tex_create(tex_type_image_nomips | tex_type_cubemap);
-	tex_set_id(result, cubemap_id);
 	result->header.state = asset_state_loading;
+	if (!assets_claim_id((void**)&result, cubemap_id)) return result;
 
 	tex_load_t *load_data = tex_load_create(result, flags, 1);
 	load_data->file_names    = sk_malloc_t(char *, 1);
@@ -1190,18 +1215,23 @@ tex_t tex_create_cubemap_file(const char *cubemap_file, tex_data_ flags, int32_t
 		skr_tex_t equirect;
 		skr_tex_create((skr_tex_fmt_)data->color_format, skr_tex_flags_readable, equirect_sampler, {data->color_width, data->color_height, 1}, 1, 0, &tex_data, &equirect);
 
-		// Make the material for converting equirect to cubemap. Copying the
-		// default material keeps this task's source private, while its
-		// pipeline stays compiled with the default. The source is a raw
-		// staging texture with no asset wrapper, so it binds at the skr level.
-		material_t convert_mat = material_copy(sk_default_material_equirect);
-		skr_material_set_tex(&convert_mat->gpu_mat, "source", &equirect);
+		// Shared GPU materials are main thread only, so this makes its own.
+		skr_material_t convert_mat = {};
+		if (!material_create_private(sk_default_material_equirect, &convert_mat)) {
+			skr_tex_destroy(&equirect);
+			skr_tex_destroy(&cube);
+			skr_cmd_end();
+			tex_write_end(tex);
+			data->error = asset_state_error;
+			return asset_action_fail;
+		}
+		skr_material_set_tex(&convert_mat, "source", &equirect);
 
 		// Convert the equirect into the cubemap's only mip level
 		skr_recti_t bounds = { 0, 0, size.x, size.y };
-		skr_renderer_blit(&convert_mat->gpu_mat, &cube, bounds);
+		skr_renderer_blit(&convert_mat, &cube, bounds);
 
-		material_release(convert_mat);
+		skr_material_destroy(&convert_mat);
 		skr_tex_destroy(&equirect);
 
 		skr_tex_t   result = cube;
@@ -1376,8 +1406,9 @@ void tex_add_zbuffer(tex_t texture, tex_format_ format) {
 
 	if (texture->depth_buffer != nullptr) tex_release(texture->depth_buffer);
 
+	static int32_t zbuffer_count = 0;
 	char id[64];
-	assets_unique_name(asset_type_tex, "sk/tex/zbuffer/", id, sizeof(id));
+	snprintf(id, sizeof(id), "sk/tex/zbuffer/%d", atomic_increment(&zbuffer_count));
 	texture->depth_buffer = tex_create(tex_type_zbuffer, format);
 	tex_set_id       (texture->depth_buffer, id);
 	tex_set_size(texture->depth_buffer, texture->width, texture->height, 1, texture->gpu_tex.layer_count, msaa);
@@ -1534,17 +1565,14 @@ void tex_set_fallback(tex_t texture, tex_t fallback) {
 	texture->meta_hash = fallback == nullptr
 		? tex_meta_hash(texture )
 		: tex_meta_hash(fallback);
+	// This also covers tex_set_surface, which always ends up here
+	atomic_increment(&tex_change_count);
 }
 
 ///////////////////////////////////////////
 
 tex_t tex_find(const char *id) {
-	tex_t result = (tex_t)assets_find(id, asset_type_tex);
-	if (result != nullptr) {
-		tex_addref(result);
-		return result;
-	}
-	return nullptr;
+	return (tex_t)assets_find(id, asset_type_tex);
 }
 
 ///////////////////////////////////////////
@@ -1639,7 +1667,7 @@ static bool32_t tex_sh_resolve(tex_t texture, bool32_t block) {
 
 	if (texture->light_info == nullptr)
 		texture->light_info = sk_malloc_t(spherical_harmonics_t, 1);
-	skr_buffer_get    (&texture->sh_buffer, texture->light_info->coefficients, sizeof(spherical_harmonics_t));
+	skr_buffer_peek   (&texture->sh_buffer, texture->light_info->coefficients, sizeof(spherical_harmonics_t));
 	skr_buffer_destroy(&texture->sh_buffer);
 	texture->sh_buffer  = {};
 	texture->sh_pending = false;
@@ -1677,7 +1705,7 @@ static bool _tex_compute_sh_dispatch(tex_t texture, const skr_tex_t* image) {
 	// A dispatch already in flight must land before its buffer is replaced.
 	tex_sh_resolve(texture, true);
 
-	skr_buffer_create(nullptr, 1, sizeof(spherical_harmonics_t), skr_buffer_type_storage, (skr_use_)(skr_use_dynamic | skr_use_compute_write), &texture->sh_buffer);
+	skr_buffer_create(nullptr, 1, sizeof(spherical_harmonics_t), skr_buffer_type_storage, (skr_use_)(skr_use_readback | skr_use_compute_write | skr_use_uninitialized), &texture->sh_buffer);
 
 	skr_compute_t      sh_compute = {};
 	skr_compute_info_t sh_info    = {};
@@ -1762,6 +1790,8 @@ static void _tex_set_color_flat(tex_t texture, tex_format_ format, int32_t width
 	}
 
 	bool gen_mips = tex_gens_mips(texture->type, format) && mip_count <= 1;
+	bool nested   = skr_cmd_is_active();
+	skr_cmd_begin();
 	if (!valid || different_size || different_msaa || different_fmt || !dynamic) {
 		skr_tex_flags_    flags   = tex_type_to_skr_flags(texture->type, format);
 		skr_tex_sampler_t sampler = tex_get_skr_sampler(texture);
@@ -1781,16 +1811,18 @@ static void _tex_set_color_flat(tex_t texture, tex_format_ format, int32_t width
 		} else if (gen_mips && flat_data != nullptr) {
 			skr_tex_generate_mips(&new_tex, nullptr);
 		}
+		tex_upload_cmd_end(nested);
 		tex_land(texture, new_tex, width, height, depth, format);
 
 		if (texture->depth_buffer != nullptr) {
 			tex_set_size   (texture->depth_buffer, width, height, 1, texture->gpu_tex.layer_count, multisample);
 			tex_set_zbuffer(texture, texture->depth_buffer);
 		}
-	} else if (flat_data != nullptr) {
+	} else {
 		// Dynamic textures update in place
 		skr_tex_set_data(&texture->gpu_tex, &tex_data);
 		if (gen_mips) skr_tex_generate_mips(&texture->gpu_tex, nullptr);
+		tex_upload_cmd_end(nested);
 	}
 
 	// New content makes cached lighting stale, but the cache keeps answering
@@ -1848,7 +1880,7 @@ void tex_set_size(tex_t texture, int32_t width, int32_t height, int32_t depth, i
 ///////////////////////////////////////////
 
 // Settles the GPU format up front, so Tex.Format is final on return.
-static tex_upload_t* tex_upload_create(tex_t tex, int32_t width, int32_t height, int32_t depth, void** layers, int32_t array_count, int32_t mip_count, int32_t multisample, tex_format_ format, tex_data_ flags) {
+static tex_upload_t* tex_upload_create(tex_t tex, int32_t width, int32_t height, int32_t depth, const void* const* layers, int32_t array_count, int32_t mip_count, int32_t multisample, tex_format_ format, tex_data_ flags) {
 	tex_upload_t* upload = sk_malloc_zero_t(tex_upload_t, 1);
 	upload->write       = tex_write_issue(tex);
 	upload->flags       = flags;
@@ -1889,17 +1921,11 @@ static void tex_upload_run(tex_t tex, tex_upload_t* upload) {
 
 // Between tex_write_begin and end, so uploads land in order.
 static void tex_upload_drain(tex_t tex) {
-	// Submit before returning, since the next drain may be on another thread
-	// and destroy what this one uploaded.
-	bool was_active = skr_cmd_is_active();
-	skr_cmd_begin();
 	tex_upload_t* upload;
 	while ((upload = (tex_upload_t*)atomic_exchange_ptr(&tex->upload_pending, nullptr)) != nullptr) {
 		if (tex_write_claim(tex, upload->write)) tex_upload_run (tex, upload);
 		else                                     tex_upload_free(upload);
 	}
-	if (was_active) skr_cmd_flush();
-	skr_cmd_end();
 }
 
 ///////////////////////////////////////////
@@ -1954,7 +1980,7 @@ static void tex_upload_submit(tex_t tex, tex_upload_t* upload, int32_t priority)
 
 ///////////////////////////////////////////
 
-void tex_set_color_arr_mips(tex_t texture, int32_t width, int32_t height, void** array_data, int32_t array_count, int32_t mip_count, int32_t multisample, tex_data_ flags, tex_format_ data_format, int32_t priority) {
+void tex_set_color_arr_mips(tex_t texture, int32_t width, int32_t height, const void* const* array_data, int32_t array_count, int32_t mip_count, int32_t multisample, tex_data_ flags, tex_format_ data_format, int32_t priority) {
 	profiler_zone();
 
 	if (texture->type & tex_type_volume) {
@@ -1969,13 +1995,13 @@ void tex_set_color_arr_mips(tex_t texture, int32_t width, int32_t height, void**
 
 ///////////////////////////////////////////
 
-void tex_set_color_arr(tex_t texture, int32_t width, int32_t height, void** array_data, int32_t array_count, int32_t multisample, tex_data_ flags, tex_format_ data_format, int32_t priority) {
+void tex_set_color_arr(tex_t texture, int32_t width, int32_t height, const void* const* array_data, int32_t array_count, int32_t multisample, tex_data_ flags, tex_format_ data_format, int32_t priority) {
 	tex_set_color_arr_mips(texture, width, height, array_data, array_count, 1, multisample, flags, data_format, priority);
 }
 
 ///////////////////////////////////////////
 
-void tex_set_mem(tex_t texture, void* data, size_t data_size, tex_data_ flags, int32_t priority) {
+void tex_set_mem(tex_t texture, const void* data, size_t data_size, tex_data_ flags, int32_t priority) {
 	profiler_zone();
 
 	tex_load_t* load_data = tex_load_create(texture, flags, 1);
@@ -2091,14 +2117,14 @@ void tex_lighting_dirty(tex_t texture) {
 
 ///////////////////////////////////////////
 
-void tex_set_colors(tex_t texture, int32_t width, int32_t height, void *data, tex_data_ flags, tex_format_ data_format, int32_t priority) {
-	void *data_arr[1] = { data };
+void tex_set_colors(tex_t texture, int32_t width, int32_t height, const void *data, tex_data_ flags, tex_format_ data_format, int32_t priority) {
+	const void *data_arr[1] = { data };
 	tex_set_color_arr(texture, width, height, data_arr, 1, 1, flags, data_format, priority);
 }
 
 ///////////////////////////////////////////
 
-void tex_set_colors_3d(tex_t texture, int32_t width, int32_t height, int32_t depth, void *data, tex_data_ flags, tex_format_ data_format, int32_t priority) {
+void tex_set_colors_3d(tex_t texture, int32_t width, int32_t height, int32_t depth, const void *data, tex_data_ flags, tex_format_ data_format, int32_t priority) {
 	profiler_zone();
 
 	if (!(texture->type & tex_type_volume)) {
@@ -2160,6 +2186,7 @@ void tex_set_options(tex_t texture, tex_sample_ sample, tex_address_ address_mod
 	texture->sample_comp  = compare;
 
 	_tex_set_options(&texture->gpu_tex, sample, address_mode, texture->sample_comp, anisotropy_level);
+	atomic_increment(&tex_change_count);
 	tex_update_label(texture);
 }
 
@@ -2366,7 +2393,9 @@ void tex_set_meta(tex_t texture, int32_t width, int32_t height, int32_t depth, i
 	texture->format      = format;
 
 	if (texture->fallback == nullptr) {
+		uint64_t prev = texture->meta_hash;
 		texture->meta_hash = tex_meta_hash(texture);
+		if (texture->meta_hash != prev) atomic_increment(&tex_change_count);
 	}
 
 	// Make sure the asset knows it now has meta values, but don't overwrite
@@ -2644,7 +2673,7 @@ tex_t tex_gen_cubemap(const gradient_t gradient_bot_to_top, vec3 gradient_dir, i
 
 		float    pct = (vec3_dot(dir, gradient_dir) + 1.0f) * 0.5f;
 		color128 c   = gradient_get(gradient_bot_to_top, pct);
-		sh_add(sh, dir, { c.r, c.g, c.b });
+		sh_add(&sh, dir, { c.r, c.g, c.b });
 	}
 
 	for (int32_t i = 0; i < 9; i++)
@@ -2829,17 +2858,18 @@ static asset_action_result_ tex_reflection_generate(asset_task_t*, asset_header_
 
 	skr_cmd_begin();
 
-	// Fill the base level from the source, box filtered in one pass. Copying
-	// the default material keeps this task's parameters private, while its
-	// pipeline stays compiled with the default.
+	// Fill the base level from the source, box filtered in one pass.
+	// Shared GPU materials are main thread only, so this makes its own.
 	{
 		material_t downsample_mat = material_copy(sk_default_material_cubemap_downsample);
 		material_set_texture(downsample_mat, "source", source);
 		material_set_float  (downsample_mat, "size_ratio", (float)source->width / (float)size);
 
-		skr_recti_t bounds = { 0, 0, size, size };
-		skr_renderer_blit(&downsample_mat->gpu_mat, target, bounds);
-
+		skr_material_t gpu_mat = {};
+		if (material_create_private(downsample_mat, &gpu_mat)) {
+			skr_renderer_blit(&gpu_mat, target, skr_recti_t{ 0, 0, size, size });
+			skr_material_destroy(&gpu_mat);
+		}
 		material_release(downsample_mat);
 	}
 

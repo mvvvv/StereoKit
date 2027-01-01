@@ -35,16 +35,16 @@ class DemoMaterial : ITest
 		oldSkyLight       = Lighting.Ambient;
 		oldReflection     = Lighting.Reflection;
 
-		/// :CodeSample: Lighting.SetEnvironment Tex.FromCubemapEquirectangular
+		/// :CodeSample: Lighting.SetEnvironment Tex.FromCubemap
 		/// ### Setting lighting to an equirect cubemap
 		/// Changing the environment's lighting based on an image is a really
 		/// great way to instantly get a particular feel to your scene! A neat
 		/// place to find compatible equirectangular images for this is
-		/// [Poly Haven](https://polyhaven.com/hdris)
+		/// [Poly Haven](https://polyhaven.com/hdris).
 		///
 		/// This one call shows the cubemap as the skybox, and derives the
-		/// scene's reflections and ambient light from it, all chained off
-		/// the async file load.
+		/// scene's reflections and ambient light from it. It all waits on the
+		/// file load for you, so there's no need to block until it's done!
 		Lighting.SetEnvironment(Tex.FromCubemap("old_depot.hdr"));
 		/// And here's what it looks like applied to the default Material!
 		/// ![Default Material example]({{site.screen_url}}/MaterialDefault.jpg)
@@ -142,15 +142,11 @@ class DemoMaterial : ITest
 		/// :End:
 
 		/// :CodeSample: Default.MaterialPBR Material.PBR
-		/// Occlusion (R), Roughness (G), and Metal (B) are stored
-		/// respectively in the R, G and B channels of their texture.
-		/// Occlusion can be separated out into a different texture as per
-		/// the GLTF spec, so you do need to assign it separately from the
-		/// Metal texture.
+		/// Roughness and Metal are stored respectively in the G and B
+		/// channels of the Metal texture.
 		matPBR = Material.PBR.Copy();
-		matPBR[MatParamName.DiffuseTex  ] = Tex.FromFile("metal_plate_diff.jpg");
-		matPBR[MatParamName.MetalTex    ] = Tex.FromFile("metal_plate_metal.jpg", TexData.None);
-		matPBR[MatParamName.OcclusionTex] = Tex.FromFile("metal_plate_metal.jpg", TexData.None);
+		matPBR[MatParamName.DiffuseTex] = Tex.FromFile("metal_plate_diff.jpg");
+		matPBR[MatParamName.MetalTex  ] = Tex.FromFile("metal_plate_metal.jpg", TexData.None);
 		/// ![PBR material example]({{site.screen_url}}/MaterialPBR.jpg)
 		/// :End:
 

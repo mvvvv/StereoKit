@@ -76,8 +76,31 @@ static asset_action_result_ mesh_file_build(asset_task_t*, asset_header_t* asset
 	}
 	sk_free(load->file_data);
 	load->file_size = 0;
-	if (!built) asset->state = asset_state_error_unsupported;
-	return built ? asset_action_done : asset_action_fail;
+	if (!built) {
+		asset->state = asset_state_error_unsupported;
+		return asset_action_fail;
+	}
+
+	// The builders all make vert_t, the mesh may store something else
+	mesh_t mesh = (mesh_t)asset;
+	if (mesh->vert_format != VERT_FORMAT_VERT && load->mesh.vert_count > 0) {
+		void*   stored    = sk_malloc(load->mesh.vert_count * vert_format_get_stride(mesh->vert_format));
+		int32_t format_id = mesh_convert_verts(VERT_FORMAT_VERT, load->mesh.verts, mesh->vert_format, mesh->vert_auto, stored, load->mesh.vert_count);
+		sk_free(load->mesh.verts);
+		load->mesh.verts = stored;
+
+		vert_format_addref (format_id);
+		vert_format_release(load->mesh.vert_format);
+		load->mesh.vert_format = format_id;
+	}
+	if (load->mesh.vert_count <= 65536 && load->mesh.ind_count > 0) {
+		uint16_t* narrow = sk_malloc_t(uint16_t, load->mesh.ind_count);
+		mesh_narrow_inds((const vind_t*)load->mesh.inds, narrow, load->mesh.ind_count, load->mesh.vert_count);
+		sk_free(load->mesh.inds);
+		load->mesh.inds       = narrow;
+		load->mesh.ind_stride = sizeof(uint16_t);
+	}
+	return asset_action_done;
 }
 
 ///////////////////////////////////////////
@@ -100,10 +123,9 @@ static void mesh_file_on_failure(asset_header_t* asset, void*) {
 ///////////////////////////////////////////
 
 static void mesh_file_add_task(mesh_t mesh, mesh_file_load_t* load, const asset_action_t* actions, int32_t action_count, int32_t priority, size_t complexity_bytes) {
-	mesh->header.state     = asset_state_loading;
 	load->mesh.calc_bounds = true;
-	load->mesh.vert_format = VERT_FORMAT_DEFAULT;
-	vert_format_addref(VERT_FORMAT_DEFAULT);
+	load->mesh.vert_format = VERT_FORMAT_VERT;
+	vert_format_addref(VERT_FORMAT_VERT);
 
 	asset_task_t task = {};
 	task.asset        = &mesh->header;
@@ -119,27 +141,45 @@ static void mesh_file_add_task(mesh_t mesh, mesh_file_load_t* load, const asset_
 
 ///////////////////////////////////////////
 
-mesh_t mesh_create_mem_ex(const char* filename_utf8, const void* data, size_t data_size, int32_t priority, svg_options_t svg_options) {
-	mesh_format_ format = mesh_file_format(filename_utf8);
+// .ply has a signature, the rest go by the id's extension, like Model.
+static mesh_format_ mesh_file_format_mem(const char* id, const void* data, size_t data_size) {
+	const char* bytes = (const char*)data;
+	if (data_size >= 4 && memcmp(bytes, "ply", 3) == 0 && (bytes[3] == '\n' || bytes[3] == '\r')) return mesh_format_ply;
+	return mesh_file_format(id);
+}
+
+///////////////////////////////////////////
+
+mesh_t mesh_create_mem_ex(const char* unique_id_utf8, const void* data, size_t data_size, int32_t priority, svg_options_t svg_options) {
+	mesh_t result = mesh_find(unique_id_utf8);
+	if (result != nullptr)
+		return result;
+
+	mesh_format_ format = mesh_file_format_mem(unique_id_utf8, data, data_size);
 	if (format == mesh_format_none) {
-		log_errf("Issue loading %s! Unrecognized file extension.", filename_utf8);
+		log_errf("Issue loading %s! Unrecognized file extension.", unique_id_utf8);
 		return nullptr;
 	}
+
+	result = mesh_create();
+	result->header.state = asset_state_loading;
+	if (!assets_claim_id((void**)&result, unique_id_utf8)) return result;
 
 	mesh_file_load_t* load = sk_malloc_zero_t(mesh_file_load_t, 1);
 	load->format      = format;
 	load->svg_options = svg_options;
-	load->filename    = string_copy(filename_utf8);
+	load->filename    = string_copy(unique_id_utf8);
 	load->file_size   = data_size;
-	load->file_data   = sk_malloc(data_size);
+	// Text formats parse up to a terminator, like file reads give them.
+	load->file_data   = sk_malloc(data_size + 1);
 	memcpy(load->file_data, data, data_size);
+	((uint8_t*)load->file_data)[data_size] = 0;
 
 	static const asset_action_t actions[] = {
 		{ mesh_file_build,   asset_affinity_heavy },
 		{ mesh_load_process, asset_affinity_heavy },
 		{ mesh_load_upload },
 	};
-	mesh_t result = mesh_create();
 	mesh_file_add_task(result, load, actions, _countof(actions), priority, data_size);
 	return result;
 }
@@ -159,6 +199,10 @@ mesh_t mesh_create_file_ex(const char* filename_utf8, int32_t priority, svg_opti
 	mesh_t result = mesh_find(id);
 	if (result != nullptr) return result;
 
+	result = mesh_create();
+	result->header.state = asset_state_loading;
+	if (!assets_claim_id((void**)&result, id)) return result;
+
 	mesh_file_load_t* load = sk_malloc_zero_t(mesh_file_load_t, 1);
 	load->format      = format;
 	load->svg_options = svg_options;
@@ -170,8 +214,6 @@ mesh_t mesh_create_file_ex(const char* filename_utf8, int32_t priority, svg_opti
 		{ mesh_load_process, asset_affinity_heavy },
 		{ mesh_load_upload },
 	};
-	result = mesh_create();
-	mesh_set_id(result, id);
 	mesh_file_add_task(result, load, actions, _countof(actions), priority, platform_file_size(filename_utf8));
 	return result;
 }
@@ -184,8 +226,8 @@ mesh_t mesh_create_file(const char* filename_utf8, int32_t priority) {
 
 ///////////////////////////////////////////
 
-mesh_t mesh_create_mem(const char* filename_utf8, const void* data, size_t data_size, int32_t priority) {
-	return mesh_create_mem_ex(filename_utf8, data, data_size, priority, svg_options_default);
+mesh_t mesh_create_mem(const char* unique_id_utf8, const void* data, size_t data_size, int32_t priority) {
+	return mesh_create_mem_ex(unique_id_utf8, data, data_size, priority, svg_options_default);
 }
 
 }

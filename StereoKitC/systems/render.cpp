@@ -164,7 +164,6 @@ struct render_state_t {
 	bool32_t                initialized;
 	skr_render_list_t       gpu_render_list;
 
-	material_buffer_t       shader_globals;
 	matrix                  camera_root;
 	matrix                  camera_root_final;
 	matrix                  camera_root_final_inv;
@@ -228,8 +227,6 @@ bool render_init() {
 	local.primary_filter        = render_layer_all_first_person;
 	local.capture_filter        = render_layer_all_first_person;
 	local.list_active           = nullptr;
-
-	local.shader_globals  = material_buffer_create(sizeof(local.global_buffer));
 
 	skr_render_list_create(&local.gpu_render_list);
 
@@ -304,19 +301,12 @@ void render_shutdown() {
 	}
 	local.globals    .free();
 	local.globals_app.free();
-	material_buffer_release(local.shader_globals);
 
 	skr_render_list_destroy(&local.gpu_render_list);
 
 	local = {};
 
 	hierarchy_shutdown();
-}
-
-///////////////////////////////////////////
-
-const skr_vert_type_t* render_get_default_vert() {
-	return vert_format_get_skr(VERT_FORMAT_DEFAULT);
 }
 
 ///////////////////////////////////////////
@@ -397,9 +387,12 @@ projection_ render_get_projection() {
 void render_update_projection() {
 	if (!local.initialized) return;
 
-	// Both paths need the aspect ratio
-	float aspect = (float)device_display_get_width() / device_display_get_height();
+	// Offscreen has no display size
+	int32_t width  = device_display_get_width ();
+	int32_t height = device_display_get_height();
+	float   aspect = width > 0 && height > 0 ? (float)width / height : 1;
 
+	fov_info_t fov = {};
 	if (local.projection_type == projection_perspective) {
 		
 		math_fast_to_matrix(
@@ -410,18 +403,10 @@ void render_update_projection() {
 				local.clip_planes.y),
 			&local.default_camera_proj);
 
-		// Update the FoV data
-		backend_xr_type_ type = backend_xr_get_type();
-		if (type == backend_xr_type_none ||
-			type == backend_xr_type_simulator) {
-
-			fov_info_t fov;
-			fov.top    = local.fov * 0.5f;
-			fov.bottom = -fov.top;
-			fov.right  =  fov.top * aspect;
-			fov.left   = -fov.right;
-			device_data.display_fov = fov;
-		}
+		fov.top    = local.fov * 0.5f;
+		fov.bottom = -fov.top;
+		fov.right  = atanf(tanf(fov.top * deg2rad) * aspect) * rad2deg;
+		fov.left   = -fov.right;
 	} else {
 
 		math_fast_to_matrix(
@@ -431,6 +416,14 @@ void render_update_projection() {
 				local.ortho_near_clip,
 				local.ortho_far_clip),
 			&local.default_camera_proj);
+	}
+
+	// Without an XR runtime, the one view is the camera, which is the head
+	backend_xr_type_ type = backend_xr_get_type();
+	if (type == backend_xr_type_none ||
+		type == backend_xr_type_simulator) {
+		device_data.display_views[0]   = { pose_identity, fov };
+		device_data.display_view_count = 1;
 	}
 }
 
@@ -546,6 +539,12 @@ vec2 render_get_clip() {
 
 ///////////////////////////////////////////
 
+vec2 render_get_ortho_clip() {
+	return { local.ortho_near_clip, local.ortho_far_clip };
+}
+
+///////////////////////////////////////////
+
 matrix render_get_cam_root() {
 	return local.camera_root;
 }
@@ -584,7 +583,7 @@ void render_set_cam_root(const matrix &cam_root) {
 	local.camera_root           = cam_root;
 	local.camera_root_final     = local.sim_head * cam_root * local.sim_origin;
 	local.camera_root_final_rot = matrix_extract_rotation(local.camera_root_final);
-	matrix_inverse(local.camera_root_final, local.camera_root_final_inv);
+	matrix_inverse(local.camera_root_final, &local.camera_root_final_inv);
 }
 
 ///////////////////////////////////////////
@@ -998,9 +997,6 @@ void render_draw_queue(render_list_t list, const matrix *views, const matrix *pr
 		        log2f(1.8006f * (float)reflection_tex->width) }
 		: vec4{};
 
-	// Upload shader globals
-	material_buffer_set_data(local.shader_globals, &local.global_buffer);
-
 	// Every draw, since fallbacks resolve and render targets need transitions
 	for (int32_t i = 0; i < local.globals.count; i++) {
 		const render_global_t* g = &local.globals[i];
@@ -1020,18 +1016,14 @@ void render_pass_add_draw(skr_pass_t* pass) {
 
 ///////////////////////////////////////////
 
-// A valid post-process material declares a 'color' input attachment (the
-// scene) and no vertex inputs - it draws as a bufferless fullscreen triangle.
+// A valid post-process material reads the scene as 'color', and has no vertex
+// inputs since it draws as a bufferless fullscreen triangle.
 static bool32_t render_material_is_post_process(material_t material) {
 	if (material == nullptr || material->shader == nullptr) return false;
 
-	const sksc_shader_meta_t* meta = &material->shader->gpu_shader.meta;
-	if (meta->vertex_input_count > 0) return false;
-	for (uint32_t i = 0; i < meta->resource_count; i++) {
-		if (meta->resources[i].bind.register_type == skr_register_input_attachment &&
-		    strcmp(meta->resources[i].name, "color") == 0) return true;
-	}
-	return false;
+	const skr_shader_t* shader = &material->shader->gpu_shader;
+	return shader->meta.vertex_input_count == 0
+		&& (shader->pass_inputs.input_color || shader->pass_inputs.tile_color);
 }
 
 ///////////////////////////////////////////
@@ -1042,7 +1034,7 @@ static int32_t render_post_process_select(const material_t* materials, int32_t c
 	int32_t picked_count = 0;
 	for (int32_t i = 0; i < count; i++) {
 		if (!render_material_is_post_process(materials[i])) {
-			log_errf("'%s' is not a post-process material - its shader needs an input attachment named 'color' (SubpassInput), and no vertex inputs", materials[i] ? materials[i]->header.id_text : "null");
+			log_errf("'%s' is not a post-process material - its shader needs a 'color' input or tile attachment, and no vertex inputs", materials[i] ? materials[i]->header.id_text : "null");
 			continue;
 		}
 		if (picked_count >= SKR_PASS_MAX_POSTFX) {
@@ -1101,16 +1093,17 @@ static void render_pass_apply_post_process(skr_pass_t* pass, material_t* picked,
 			    strcmp(meta->resources[r].name, "color") == 0) { ms_color = true; break; }
 		}
 
-		material_check_dirty(mat);
+		skr_material_t* gpu_mat = material_resolve(mat, 0);
+		if (gpu_mat == nullptr) continue;
 		if (ms_color) {
 			if (has_resolve) {
 				log_errf("Post-process chain has more than one MSAA-resolve material (SubpassInputMS 'color') - skipping '%s'", mat->header.id_text);
 				continue;
 			}
-			skr_pass_add_resolve(pass, &mat->gpu_mat);
+			skr_pass_add_resolve(pass, gpu_mat);
 			has_resolve = true;
 		} else {
-			skr_pass_add_postfx(pass, &mat->gpu_mat);
+			skr_pass_add_postfx(pass, gpu_mat);
 		}
 	}
 }
@@ -1345,11 +1338,12 @@ void render_clear() {
 ///////////////////////////////////////////
 
 void render_blit(tex_t to, material_t material) {
-	material_check_dirty(material);
+	skr_material_t* gpu_mat = material_resolve(material, 0);
+	if (gpu_mat == nullptr) return;
 
 	skr_vec3i_t size = skr_tex_get_size(&to->gpu_tex);
 	skr_recti_t bounds = { 0, 0, size.x, size.y };
-	skr_renderer_blit(&material->gpu_mat, &to->gpu_tex, bounds);
+	skr_renderer_blit(gpu_mat, &to->gpu_tex, bounds);
 	tex_lighting_dirty(to);
 }
 
@@ -1434,7 +1428,7 @@ void render_to(tex_t to_rendertarget, int32_t to_target_index, const matrix* cam
 	action.viewpoint.rendertarget_index = to_target_index;
 	action.viewpoint.view_count         = view_count;
 	for (int32_t i = 0; i < view_count; i++) {
-		matrix_inverse(cameras[i], action.viewpoint.cameras[i]);
+		matrix_inverse(cameras[i], &action.viewpoint.cameras[i]);
 		action.viewpoint.projections[i] = projections[i];
 	}
 	action.viewpoint.layer_filter      = s->layer_filter == 0 ? render_layer_all : s->layer_filter;
@@ -1468,12 +1462,7 @@ vec3 render_unproject_pt(vec3 normalized_screen_pt) {
 ///////////////////////////////////////////
 
 render_list_t render_list_find(const char* id) {
-	render_list_t result = (render_list_t)assets_find(id, asset_type_render_list);
-	if (result != nullptr) {
-		render_list_addref(result);
-		return result;
-	}
-	return nullptr;
+	return (render_list_t)assets_find(id, asset_type_render_list);
 }
 
 ///////////////////////////////////////////
@@ -1531,6 +1520,10 @@ void render_list_push(render_list_t list) {
 ///////////////////////////////////////////
 
 void render_list_pop() {
+	if (local.list_stack.count == 0) {
+		log_err("RenderList.Pop without a Push!");
+		return;
+	}
 	render_list_release(local.list_stack[local.list_stack.count-1]);
 	local.list_stack.pop();
 	local.list_active = local.list_stack.count > 0 
@@ -1557,16 +1550,13 @@ static void render_list_execute(render_list_t list, render_layer_ filter, int32_
 
 	if (list->queue.count == 0) return;
 
-	// Make sure all materials are up-to-date
+	// Resolve everything before adding any, since resolving can change a GPU
+	// material that's already in the list.
 	material_t curr = nullptr;
 	for (int32_t i = 0; i < list->queue.count; i++) {
-		if (curr == list->queue[i].material) continue;
+		if (curr == list->queue[i].material || (list->queue[i].layer & filter) == 0) continue;
 		curr = list->queue[i].material;
-
-		material_t check = material_variant == 0
-			? curr
-			: curr->variants[material_variant - 1];
-		if (check) material_check_dirty(check);
+		material_resolve(curr, material_variant);
 	}
 
 	for (int32_t i = 0; i < list->queue.count; i++) {
@@ -1575,13 +1565,9 @@ static void render_list_execute(render_list_t list, render_layer_ filter, int32_
 		// Skip this item if it's filtered out
 		if ((item->layer & filter) == 0) continue;
 
-		// Pick the right material according to the variant
-		material_t item_mat = material_variant == 0
-			? item->material
-			: item->material->variants[material_variant - 1];
-
-		// Skip if the material variant is null
-		if (item_mat == nullptr) continue;
+		// No assigned variant means it doesn't draw
+		skr_material_t *gpu_mat = material_resolved(item->material, material_variant);
+		if (gpu_mat == nullptr) continue;
 
 		// Prepare instance data - transpose the matrix for GPU
 		XMMATRIX transpose = XMMatrixTranspose(item->transform);
@@ -1590,7 +1576,7 @@ static void render_list_execute(render_list_t list, render_layer_ filter, int32_
 		// Add to sk_renderer's render list - it handles sorting and batching
 		skr_render_list_add_indexed(gpu_list,
 			&item->mesh->gpu_mesh,
-			&item_mat->gpu_mat,
+			gpu_mat,
 			0, item->mesh_inds, 0,
 			&inst, sizeof(inst), 1);
 	}

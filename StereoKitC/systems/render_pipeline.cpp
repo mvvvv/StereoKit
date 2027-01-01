@@ -8,6 +8,9 @@
 
 #include <sk_renderer.h>
 #include <stdio.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace sk {
 
@@ -37,8 +40,51 @@ struct pipeline_surface_t {
 
 struct render_pipeline_state_t {
 	array_t<pipeline_surface_t> surfaces;
+	int32_t                     frame_sync_fd;
+	bool                        has_frame_sync_fd;
+	bool                        want_frame_sync_fd;
+	bool                        no_frame_sync_fd; // Export failed, retrying would stall each frame
 };
 static render_pipeline_state_t local = {};
+
+static void render_pipeline_close_sync_fd() {
+	if (!local.has_frame_sync_fd) return;
+#if !defined(_WIN32)
+	if (local.frame_sync_fd >= 0) close(local.frame_sync_fd);
+#endif
+	local.frame_sync_fd     = -1;
+	local.has_frame_sync_fd = false;
+}
+
+static void render_pipeline_end_frame(skr_surface_t** surfaces, uint32_t count) {
+	// An unconsumed FD means the caller stopped asking; stop exporting until asked again
+	if (local.has_frame_sync_fd) {
+		render_pipeline_close_sync_fd();
+		local.want_frame_sync_fd = false;
+	}
+	if (local.want_frame_sync_fd) {
+		int32_t  fd  = -1;
+		skr_err_ err = skr_renderer_frame_end_fd(surfaces, count, &fd);
+		if (err == skr_err_success && fd >= 0) {
+			local.frame_sync_fd     = fd;
+			local.has_frame_sync_fd = true;
+		} else if (err != skr_err_success) {
+			local.want_frame_sync_fd = false;
+			local.no_frame_sync_fd   = true;
+		}
+	} else {
+		skr_renderer_frame_end(surfaces, count);
+	}
+}
+
+int32_t render_pipeline_take_frame_sync_fd() {
+	local.want_frame_sync_fd = !local.no_frame_sync_fd;
+	if (!local.has_frame_sync_fd) return -1;
+	int32_t fd              = local.frame_sync_fd;
+	local.frame_sync_fd     = -1;
+	local.has_frame_sync_fd = false;
+	return fd;
+}
 
 ///////////////////////////////////////////
 
@@ -108,8 +154,8 @@ void render_pipeline_draw() {
 			skr_vec3i_t dst = skr_tex_get_size(s->resolve_target);
 			material_set_vector2(s->present_mat, "uv_scale", vec2{ (float)width /  s->width, (float)height /  s->height });
 			material_set_vector2(s->present_mat, "uv_clamp", vec2{ (width-0.5f) / s->width, (height-0.5f) / s->height });
-			material_check_dirty(s->present_mat);
-			skr_renderer_blit(&s->present_mat->gpu_mat, s->resolve_target, skr_recti_t{ 0, 0, dst.x, dst.y });
+			skr_material_t* present_mat = material_resolve(s->present_mat, 0);
+			if (present_mat) skr_renderer_blit(present_mat, s->resolve_target, skr_recti_t{ 0, 0, dst.x, dst.y });
 		}
 	}
 
@@ -120,6 +166,7 @@ void render_pipeline_draw() {
 ///////////////////////////////////////////
 
 void render_pipeline_shutdown() {
+	render_pipeline_close_sync_fd();
 	for (int32_t i = 0; i < local.surfaces.count; i++)
 		render_pipeline_surface_destroy(i);
 	local.surfaces.free();
@@ -138,7 +185,7 @@ void render_pipeline_skip_present() {
 	profiler_zone();
 	// End the frame without presenting to any swapchain surface.
 	// Used by OpenXR which manages its own swapchains externally.
-	skr_renderer_frame_end(nullptr, 0);
+	render_pipeline_end_frame(nullptr, 0);
 }
 
 ///////////////////////////////////////////
@@ -252,8 +299,10 @@ bool32_t render_pipeline_surface_resize(pipeline_surface_id surface_id, int32_t 
 static void render_pipeline_surface_update_present(pipeline_surface_id surface_id, skr_tex_t* swapchain_tex) {
 	pipeline_surface_t* surface = &local.surfaces[surface_id];
 
+	// A format mismatch needs the blit too, which converts it.
 	skr_vec3i_t size = skr_tex_get_size(swapchain_tex);
-	surface->present_active = size.x != surface->width || size.y != surface->height || surface->viewport_scale < 1;
+	surface->present_active = size.x != surface->width || size.y != surface->height || surface->viewport_scale < 1
+		|| skr_tex_get_format(swapchain_tex) != (skr_tex_fmt_)surface->color;
 	if (surface->present_active == false) return;
 
 	if (surface->present_mat == nullptr)
@@ -269,7 +318,7 @@ static void render_pipeline_surface_update_present(pipeline_surface_id surface_i
 		tex_set_address(surface->present_tex, tex_address_clamp);
 	}
 	// A resize swaps the GPU texture out from under the binding, but that
-	// changes the tex's meta hash, so material_check_dirty rebinds it.
+	// changes the tex's meta hash, so material_resolve rebinds it.
 	if (surface->present_tex->width != surface->width || surface->present_tex->height != surface->height)
 		tex_set_size(surface->present_tex, surface->width, surface->height, 1, surface->array_count, 1);
 	if (fresh)
@@ -307,7 +356,7 @@ void render_pipeline_surface_present_swapchain(pipeline_surface_id surface_id, s
 	if (surface->resolve_target) {
 		// End frame with surface synchronization
 		skr_surface_t* surfaces[] = { skr_surface };
-		skr_renderer_frame_end(surfaces, 1);
+		render_pipeline_end_frame(surfaces, 1);
 
 		// Present to the screen
 		{

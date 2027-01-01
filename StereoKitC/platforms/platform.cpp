@@ -139,14 +139,9 @@ bool platform_init() {
 	});
 
 
-	skr_bind_settings_t skr_binds = {};
-	skr_binds.instance_slot = 12; // Instance data binds to slot t12
-	skr_binds.material_slot = 0;  // Material data binds to $Globals, which is slot b0
-	skr_binds.system_slot   = 1;  // StereoKit's system data goes in slot b1
 	skr_settings_t skr_settings = {};
 	skr_settings.app_name          = settings->app_name;
 	skr_settings.app_version       = 1;
-	skr_settings.bind_settings     = &skr_binds;
 	#if defined(SK_DEBUG)
 	skr_settings.enable_validation = true;
 	#endif
@@ -637,7 +632,7 @@ void platform_read_file_async(const char* filename, platform_read_callback_t cal
 
 ///////////////////////////////////////////
 
-bool32_t platform_write_file(const char* filename, void* data, size_t size) {
+bool32_t platform_write_file(const char* filename, const void* data, size_t size) {
 	if (!ska_file_write(filename, data, size)) {
 		log_diagf("platform_write_file can't write %s", filename);
 		return false;

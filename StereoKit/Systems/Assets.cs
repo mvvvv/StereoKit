@@ -13,33 +13,71 @@ namespace StereoKit
 			public AssetOnLoadCallback callback;
 		}
 
-		/// <summary>This is the index of the current asset loading task. Note
-		/// that to load one asset, multiple tasks are generated.</summary>
+		/// <summary>The number of asset loading tasks that have finished since
+		/// StereoKit started. Together with `TotalTasks`, this makes a handy
+		/// progress bar, where progress is
+		/// `(CurrentTask - startCount) / (TotalTasks - startCount)` from a
+		/// `startCount` you grab when loading begins. Most assets load as a
+		/// single task, though some (like a Model's textures) add more.
+		/// </summary>
 		public static int CurrentTask => NativeAPI.assets_current_task();
 
 		/// <summary>This is the total number of tasks that have been added to
-		/// the loading system, including all completed and pending tasks. Note
-		/// that to load one asset, multiple tasks are generated.</summary>
+		/// the loading system since StereoKit started, including all completed
+		/// and pending tasks. See `CurrentTask` for using this as a progress
+		/// bar.</summary>
 		public static int TotalTasks => NativeAPI.assets_total_tasks();
 
 		/// <summary>StereoKit processes tasks in order of priority. This
-		/// returns the priority of the current task, and can be used to wait
-		/// until all tasks within a certain priority range have been
-		/// completed.</summary>
+		/// returns the priority of the most urgent task still waiting, or
+		/// int.MaxValue when nothing is queued. It can be used to wait until
+		/// all tasks within a certain priority range have been completed.
+		/// </summary>
 		public static int CurrentTaskPriority => NativeAPI.assets_current_task_priority();
 
 		/// <summary>This will block the execution of the application until
-		/// all asset tasks below the priority value have completed loading.
-		/// To block until all assets are loaded, pass in int.MaxValue for the
-		/// priority.</summary>
-		/// <param name="priority">Block the app until this priority level is
-		/// complete.</param>
+		/// all asset tasks at or below the priority value have completed
+		/// loading. To block until all assets are loaded, pass in
+		/// int.MaxValue for the priority. `OnLoaded` callbacks don't fire
+		/// from inside this call, they run at the end of the frame. Calling
+		/// it from an asset loading thread logs an error and returns right
+		/// away.</summary>
+		/// <param name="priority">Block the app until this priority level,
+		/// and every more urgent (lower) one, is complete.</param>
 		public static void BlockForPriority(int priority) => NativeAPI.assets_block_for_priority(priority);
+
+		/// <summary>Sets the vertex type that new Meshes store their
+		/// vertices as, for the whole app! This must be called before
+		/// `SK.Initialize`, and applies to every Mesh that's created,
+		/// generated, or loaded as part of a Model. A type is also a
+		/// request, so loading a GLTF with a type that has a tangent or a
+		/// second texture coordinate will fill those in from the file.
+		///
+		/// StereoKit's default is a 24 byte type, see VertexPacked. A
+		/// single Mesh can use a different type through
+		/// `Mesh.SetVerts&lt;T&gt;`.</summary>
+		public static void SetVertType<T>() where T : unmanaged
+			=> SetVertType(VertLayout<T>.Components);
+
+		/// <summary>Sets the vertex type that new Meshes store their
+		/// vertices as, for the whole app! This must be called before
+		/// `SK.Initialize`, and applies to every Mesh that's created,
+		/// generated, or loaded as part of a Model. A single Mesh can use a
+		/// different type through `Mesh.SetVerts&lt;T&gt;`.</summary>
+		/// <param name="type">The components of the vertex type, in the
+		/// order they're stored. Null goes back to StereoKit's default.
+		/// </param>
+		public static void SetVertType(VertComponent[] type)
+			=> NativeAPI.assets_set_vert_type(type, type == null ? 0 : type.Length);
 
 		/// <summary>This will block execution until the given asset reaches
 		/// the specified loading state. If the asset has already reached or
 		/// passed that state, this returns immediately. If the asset is in
-		/// an error state, this also returns immediately.</summary>
+		/// an error state, this also returns immediately. `OnLoaded`
+		/// callbacks don't fire from inside this call, they run at the end
+		/// of the frame. MaterialBuffer and ComputeBuffer are ignored, and
+		/// calling this from an asset loading thread logs an error and
+		/// returns right away.</summary>
 		/// <param name="asset">The asset to wait on.</param>
 		/// <param name="state">The state to wait for, such as
 		/// AssetState.Loaded or AssetState.LoadedMeta.</param>
@@ -74,7 +112,7 @@ namespace StereoKit
 		/// <summary>A list of supported texture format extensions. This pairs
 		/// pretty well with `Platform.FilePicker` when attempting to load a
 		/// `Tex`!</summary>
-		public static readonly string[] TextureFormats = { ".jpg", ".png", ".hdr", ".tga", ".bmp", ".psd", ".pic", ".qoi", ".gif", ".ktx2" };
+		public static readonly string[] TextureFormats = { ".jpg", ".png", ".hdr", ".tga", ".bmp", ".psd", ".qoi", ".gif", ".ktx2" };
 
 		private static AssetType TypeToAssetType(Type t)
 		{
@@ -128,6 +166,17 @@ namespace StereoKit
 			}
 		}
 
+		// assets_get_index hands back a reference, which a wrapper takes over or
+		// this releases. The list can shift between calls, so the type is rechecked.
+		private static IAsset AssetAtIndex(int index, AssetType type)
+		{
+			IntPtr inst = NativeAPI.assets_get_index(index);
+			if (inst == IntPtr.Zero) return null;
+			IAsset asset = NativeAPI.asset_get_type(inst) == type ? AssetTypeToAsset(type, inst) : null;
+			if (asset == null) NativeAPI.assets_releaseref_threadsafe(inst);
+			return asset;
+		}
+
 		/// <summary>Allows for enumerating all StereoKit assets matching the
 		/// specified type.</summary>
 		/// <typeparam name="T">Any `IAsset` type.</typeparam>
@@ -142,8 +191,7 @@ namespace StereoKit
 				AssetType currType = NativeAPI.assets_get_type(i);
 				if (assetType == AssetType.None || currType == assetType)
 				{
-					IntPtr inst  = NativeAPI.assets_get_index(i);
-					IAsset asset = AssetTypeToAsset(currType, inst);
+					IAsset asset = AssetAtIndex(i, currType);
 					if (asset != null)
 						yield return (T)asset;
 				}
@@ -164,8 +212,7 @@ namespace StereoKit
 				AssetType currType = NativeAPI.assets_get_type(i);
 				if (assetType == AssetType.None || currType == assetType)
 				{
-					IntPtr inst  = NativeAPI.assets_get_index(i);
-					IAsset asset = AssetTypeToAsset(currType, inst);
+					IAsset asset = AssetAtIndex(i, currType);
 					if (asset != null)
 						yield return asset;
 				}
@@ -179,8 +226,7 @@ namespace StereoKit
 			int count = NativeAPI.assets_count();
 			for (int i = 0; i < count; i++)
 			{
-				IntPtr inst  = NativeAPI.assets_get_index(i);
-				IAsset asset = AssetTypeToAsset(NativeAPI.assets_get_type(i), inst);
+				IAsset asset = AssetAtIndex(i, NativeAPI.assets_get_type(i));
 				if (asset != null)
 					yield return asset;
 			}

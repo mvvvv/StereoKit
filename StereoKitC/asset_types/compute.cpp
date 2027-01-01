@@ -100,6 +100,19 @@ static void compute_set_spec_constant(compute_t compute, int32_t meta_idx, doubl
 	compute_recreate_gpu       (compute);
 }
 
+static void compute_reset_spec_constant(compute_t compute, int32_t meta_idx) {
+	const sksc_shader_spec_constant_t *sc = &compute->shader->gpu_shader.meta.spec_constants[meta_idx];
+	for (int32_t i = 0; i < compute->spec_override_count; i++) {
+		if (compute->spec_overrides[i].name != sc->name) continue;
+
+		bool changed = compute_resolved_spec_bits(compute, meta_idx) != sc->default_value;
+		compute->spec_override_count -= 1;
+		compute->spec_overrides[i] = compute->spec_overrides[compute->spec_override_count];
+		if (changed) compute_recreate_gpu(compute);
+		return;
+	}
+}
+
 // Effective (override or default) value of a spec constant, as a double.
 static double compute_get_spec_constant(compute_t compute, int32_t meta_idx) {
 	const sksc_shader_spec_constant_t *sc = &compute->shader->gpu_shader.meta.spec_constants[meta_idx];
@@ -130,15 +143,23 @@ compute_t compute_create(shader_t shader) {
 	const sksc_shader_meta_t *meta = &shader->gpu_shader.meta;
 
 	result->texture_count = 0;
-	result->buffer_count  = 0;
 	for (uint32_t i = 0; i < meta->resource_count; i++) {
 		skr_register_ reg = (skr_register_)meta->resources[i].bind.register_type;
-		if      (reg == skr_register_texture   || reg == skr_register_readwrite_tex) result->texture_count++;
-		else if (reg == skr_register_readwrite || reg == skr_register_read_buffer)   result->buffer_count++;
+		if (reg == skr_register_texture || reg == skr_register_readwrite_tex) result->texture_count++;
 	}
+	result->buffer_count = (int32_t)meta->resource_count;
 
-	if (result->texture_count > 0) result->textures = sk_malloc_zero_t(tex_t, result->texture_count);
-	if (result->buffer_count  > 0) result->buffers  = sk_malloc_zero_t(compute_buffer_t, result->buffer_count);
+	result->constant_count = (int32_t)meta->buffer_count;
+
+	size_t size = result->texture_count  * sizeof(*result->textures)
+	            + result->buffer_count   * sizeof(*result->buffers)
+	            + result->constant_count * sizeof(*result->constants);
+	if (size > 0) {
+		result->textures  = (tex_t*)            sk_malloc(size);
+		result->buffers   = (compute_buffer_t*) (result->textures + result->texture_count);
+		result->constants = (material_buffer_t*)(result->buffers  + result->buffer_count);
+		memset(result->textures, 0, size);
+	}
 
 	return result;
 }
@@ -146,12 +167,7 @@ compute_t compute_create(shader_t shader) {
 ///////////////////////////////////////////
 
 compute_t compute_find(const char *id) {
-	compute_t result = (compute_t)assets_find(id, asset_type_compute);
-	if (result != nullptr) {
-		compute_addref(result);
-		return result;
-	}
-	return nullptr;
+	return (compute_t)assets_find(id, asset_type_compute);
 }
 
 ///////////////////////////////////////////
@@ -350,31 +366,14 @@ bool32_t compute_set_texture(compute_t compute, const char *name, tex_t texture)
 ///////////////////////////////////////////
 
 bool32_t compute_set_storage(compute_t compute, const char *name, compute_buffer_t buffer) {
-	const sksc_shader_meta_t *meta = &compute->shader->gpu_shader.meta;
+	int32_t slot = shader_meta_storage_slot(&compute->shader->gpu_shader.meta, name);
+	if (slot < 0) return false;
 
-	// Find which buffer tracking slot this resource maps to
-	int32_t  buf_idx = 0;
-	int32_t  found   = -1;
-	uint64_t hash    = hash_string(name);
-	for (uint32_t i = 0; i < meta->resource_count; i++) {
-		skr_register_ reg = (skr_register_)meta->resources[i].bind.register_type;
-		if (reg == skr_register_readwrite || reg == skr_register_read_buffer) {
-			if (meta->resources[i].name_hash == hash) {
-				found = buf_idx;
-				break;
-			}
-			buf_idx++;
-		}
+	if (compute->buffers[slot] != buffer) {
+		if (buffer != nullptr) compute_buffer_addref(buffer);
+		compute_buffer_release(compute->buffers[slot]);
+		compute->buffers[slot] = buffer;
 	}
-
-	if (found < 0 || found >= compute->buffer_count)
-		return false;
-
-	if (buffer) compute_buffer_addref(buffer);
-	compute_buffer_release(compute->buffers[found]);
-	compute->buffers[found] = buffer;
-
-	// Always forward to sk_renderer
 	skr_compute_set_buffer(&compute->gpu_compute, name, buffer ? &buffer->gpu_buffer : nullptr);
 	return true;
 }
@@ -382,22 +381,47 @@ bool32_t compute_set_storage(compute_t compute, const char *name, compute_buffer
 ///////////////////////////////////////////
 
 bool32_t compute_set_constant(compute_t compute, const char *name, material_buffer_t buffer) {
-	const sksc_shader_meta_t *meta = &compute->shader->gpu_shader.meta;
-	id_hash_t hash = hash_string(name);
+	int32_t slot = shader_meta_constant_slot(&compute->shader->gpu_shader.meta, name, buffer);
+	if (slot < 0) return false;
 
-	for (uint32_t i = 0; i < meta->buffer_count; i++) {
-		if (meta->buffers[i].name_hash != hash) continue;
-
-		skr_register_ reg = (skr_register_)meta->buffers[i].bind.register_type;
-		if (reg != skr_register_constant) {
-			log_warnf("'%s' is not a constant buffer.", name);
-			return false;
-		}
-
-		skr_compute_set_buffer(&compute->gpu_compute, name, buffer ? &buffer->buffer : nullptr);
-		return true;
+	if (compute->constants[slot] != buffer) {
+		if (buffer != nullptr) material_buffer_addref(buffer);
+		material_buffer_release(compute->constants[slot]);
+		compute->constants[slot] = buffer;
 	}
-	return false;
+	skr_compute_set_buffer(&compute->gpu_compute, name, buffer ? &buffer->buffer : nullptr);
+	return true;
+}
+
+///////////////////////////////////////////
+
+void compute_reset_param(compute_t compute, const char *name) {
+	// Different kinds can share a name
+	const shader_t  shader = compute->shader;
+	const id_hash_t id     = hash_string(name);
+	bool            found  = false;
+
+	int32_t spec_idx = compute_find_spec_constant(compute, name);
+	if (spec_idx >= 0) {
+		compute_reset_spec_constant(compute, spec_idx);
+		found = true;
+	}
+
+	int32_t var_idx = shader_find_decl(shader, material_prop_value, id);
+	if (var_idx >= 0) {
+		const sksc_shader_var_t *var           = sksc_shader_meta_get_var_info(&shader->gpu_shader.meta, var_idx);
+		const uint8_t           *default_value = shader_value_default(shader, var);
+		uint8_t                 *zeros         = default_value == nullptr ? (uint8_t*)sk_calloc(var->size) : nullptr;
+		skr_compute_set_param(&compute->gpu_compute, name, sksc_shader_var_uint8, var->size, default_value ? default_value : zeros);
+		sk_free(zeros);
+		found = true;
+	}
+
+	if (shader_find_decl(shader, material_prop_tex,      id) >= 0) { compute_set_texture (compute, name, nullptr); found = true; }
+	if (shader_find_decl(shader, material_prop_storage,  id) >= 0) { compute_set_storage (compute, name, nullptr); found = true; }
+	if (shader_find_decl(shader, material_prop_constant, id) >= 0) { compute_set_constant(compute, name, nullptr); found = true; }
+
+	if (!found) log_warnf("Compute parameter '%s' not found", name);
 }
 
 ///////////////////////////////////////////
@@ -480,8 +504,7 @@ void compute_get_param_info(compute_t compute, int32_t index, char **out_name, m
 	} else {
 		int32_t res_idx = index - buffer_ct;
 		if (out_type != nullptr) {
-			skr_register_ reg = (skr_register_)meta->resources[res_idx].bind.register_type;
-			*out_type = (reg == skr_register_readwrite || reg == skr_register_read_buffer)
+			*out_type = shader_register_is_buffer(meta->resources[res_idx].bind.register_type)
 				? material_param_buffer
 				: material_param_texture;
 		}
@@ -509,8 +532,8 @@ void compute_destroy(compute_t compute) {
 	// Release tracked data
 	for (int32_t i = 0; i < compute->texture_count; i++) tex_release(compute->textures[i]);
 	for (int32_t i = 0; i < compute->buffer_count; i++) compute_buffer_release(compute->buffers[i]);
+	for (int32_t i = 0; i < compute->constant_count; i++) material_buffer_release(compute->constants[i]);
 	sk_free(compute->textures);
-	sk_free(compute->buffers);
 
 	shader_release(compute->shader);
 	skr_compute_destroy(&compute->gpu_compute);
